@@ -94,7 +94,6 @@
         { id: 'i-refund', name: 'Rimborsi', icon: '🔁', color: '#6fb3c9' },
         { id: 'i-gifts', name: 'Regali ricevuti', icon: '🎁', color: '#dcc9a3' },
         { id: 'i-sales', name: 'Vendite', icon: '💰', color: '#e3b85c' },
-        { id: 'i-goat', name: 'The Goat', icon: '🐐', color: '#b48ad6' },
         { id: 'i-other', name: 'Altro', icon: '❓', color: '#9aa39a', locked: true },
       ],
     };
