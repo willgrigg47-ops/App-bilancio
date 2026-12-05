@@ -4,7 +4,7 @@
 
   const STORAGE_KEY = 'bilancio.data.v1';
   const DATA_VERSION = 1;
-  const APP_VERSION = '1.0.0';
+  const APP_VERSION = '1.1.0';
 
   /* =========================================================
    * Utilità
@@ -106,7 +106,7 @@
       settings: {
         name: '',
         currency: 'EUR',
-        salary: { amount: 0, payday: 27 },
+        salary: { amount: 0, payday: 27, mode: 'manual' },
         extras: [],
         vouchers: { enabled: false, mode: 'fixed', count: 20, value: 8, rollover: true },
         carryBalance: false,
@@ -138,13 +138,18 @@
     const base = defaultState();
     const out = Object.assign(base, d);
     out.settings = Object.assign(defaultState().settings, d.settings || {});
-    out.settings.salary = Object.assign({ amount: 0, payday: 27 }, out.settings.salary || {});
+    out.settings.salary = Object.assign({ amount: 0, payday: 27, mode: 'auto' }, (d.settings && d.settings.salary) || {});
     out.settings.vouchers = Object.assign({ enabled: false, mode: 'fixed', count: 20, value: 8, rollover: true }, out.settings.vouchers || {});
     out.settings.extras = Array.isArray(out.settings.extras) ? out.settings.extras : [];
     out.categories = d.categories && Array.isArray(d.categories.out) && Array.isArray(d.categories.in) ? d.categories : defaultCategories();
     out.periods = Array.isArray(d.periods) ? d.periods : [];
     out.tx = Array.isArray(d.tx) ? d.tx : [];
     out.meta = Object.assign(defaultState().meta, d.meta || {});
+    // Versioni precedenti: le rate future erano datate in anticipo; ora restano "in attesa" fino al nuovo periodo.
+    if (out.periods.length) {
+      const lastStart = out.periods[out.periods.length - 1].start;
+      out.tx.forEach((t) => { if (t.group && !t.deferred && t.group.i > 0 && t.date > lastStart && t.date > todayISO()) { t.deferred = true; t.date = ''; } });
+    }
     out.version = DATA_VERSION;
     return out;
   }
@@ -179,21 +184,36 @@
     const d = parseISO(startISO);
     return paydayDate(d.getFullYear(), d.getMonth() + 1, state.settings.salary.payday);
   }
-  function periodNextStart(i) {
-    return state.periods[i + 1] ? state.periods[i + 1].start : computeNextStart(state.periods[i].start);
+  const isManual = () => state.settings.salary.mode === 'manual';
+  /** Stima del prossimo stipendio: in manuale stesso giorno del mese dopo, in automatico il giorno fisso. */
+  function estimatedNextStart(startISO) {
+    if (!isManual()) return computeNextStart(startISO);
+    const d = parseISO(startISO);
+    return paydayDate(d.getFullYear(), d.getMonth() + 1, d.getDate());
   }
+  function periodNextStart(i) {
+    return state.periods[i + 1] ? state.periods[i + 1].start : estimatedNextStart(state.periods[i].start);
+  }
+  /** Il periodo in corso in modalità manuale non ha una fine certa: dura fino al prossimo stipendio registrato. */
+  const isOpenEnded = (i) => isManual() && i === state.periods.length - 1;
   function periodEnd(i) { return addDays(periodNextStart(i), -1); }
+  /** Fine da mostrare: se lo stipendio è in ritardo il periodo in corso si allunga fino a oggi. */
+  function periodEndShown(i) {
+    const e = periodEnd(i), today = todayISO();
+    return isOpenEnded(i) && today > e ? today : e;
+  }
   function currentIdx() { return state.periods.length - 1; }
   function periodIndexOf(iso) {
     const ps = state.periods;
     if (!ps.length || iso < ps[0].start) return -1;
     for (let i = ps.length - 1; i >= 0; i--) {
-      if (iso >= ps[i].start) return iso < periodNextStart(i) ? i : -2; // -2 = futuro
+      if (iso >= ps[i].start) return (isOpenEnded(i) || iso < periodNextStart(i)) ? i : -2; // -2 = futuro
     }
     return -1;
   }
   function periodLabel(i) {
     const s = state.periods[i].start, e = periodEnd(i);
+    if (isOpenEnded(i)) return `dal ${fmtFull(s)} · fine stimata ${fmtShort(e)}`;
     const ys = parseISO(s).getFullYear(), ye = parseISO(e).getFullYear();
     return `${fmtShort(s)}${ys !== ye ? ' ' + ys : ''} – ${fmtShort(e)} ${ye}`;
   }
@@ -216,7 +236,10 @@
     const p = { start, opening: null, vCount: 0, vValue: s.vouchers.value, vAdjust: 0, vPending: false, notice: null };
     if (opts.opening != null) {
       p.opening = opts.opening;
-    } else {
+    } else if (opts.salaryAmount != null) {
+      // stipendio registrato a mano: apre il periodo
+      if (opts.salaryAmount > 0) addTx({ type: 'in', amount: opts.salaryAmount, catId: 'i-salary', date: start, note: opts.note || 'Stipendio', opensPeriod: true });
+    } else if (!isManual()) {
       if (s.salary.amount > 0) addTx({ type: 'in', amount: s.salary.amount, catId: 'i-salary', date: start, note: 'Stipendio', auto: 'salary' });
       const month = parseISO(start).getMonth() + 1;
       s.extras.filter((e) => Number(e.month) === month && e.amount > 0).forEach((e) => {
@@ -230,12 +253,28 @@
       else { p.vCount = 0; p.vPending = true; }
     }
     if (opts.auto) p.notice = 'new';
+    if (state.periods.length) state.periods[state.periods.length - 1].notice = null;
     state.periods.push(p);
+    assignDeferredInstallments(start);
     return p;
   }
 
+  /** A ogni nuovo periodo scala la rata successiva di ogni spesa divisa su più mesi. */
+  function assignDeferredInstallments(start) {
+    const next = {};
+    state.tx.forEach((t) => {
+      if (!t.deferred || !t.group) return;
+      const cur = next[t.group.id];
+      if (!cur || t.group.i < cur.group.i) next[t.group.id] = t;
+    });
+    Object.values(next).forEach((t) => { t.deferred = false; t.wasDeferred = true; t.date = start; });
+  }
+  function unassignInstallments(start) {
+    state.tx.forEach((t) => { if (t.wasDeferred && t.date === start) { t.deferred = true; t.wasDeferred = false; t.date = ''; } });
+  }
+
   function ensurePeriods() {
-    if (!state.onboarded || !state.periods.length) return false;
+    if (!state.onboarded || !state.periods.length || isManual()) return false;
     const today = todayISO();
     let changed = false, guard = 0;
     while (guard++ < 36) {
@@ -270,6 +309,7 @@
     const future = [];
     const before = [];
     state.tx.forEach((t) => {
+      if (t.deferred) { future.push(t); return; }
       const i = periodIndexOf(t.date);
       if (i >= 0) byPeriod[i].push(t);
       else if (i === -2) future.push(t);
@@ -289,7 +329,7 @@
       const vStart = round2((p.vCount || 0) * (p.vValue || 0));
       const vCarry = state.settings.vouchers.rollover && i > 0 ? Math.max(0, per[i - 1].vResidual) : 0;
       const vResidual = round2(vStart + vCarry + (p.vAdjust || 0) - vUsed);
-      per.push({ i, txs, inc: round2(inc), out: round2(out), vUsed: round2(vUsed), carry, opening, balance, available: round2(opening + carry + inc), vStart, vCarry, vResidual, start: p.start, end: periodEnd(i) });
+      per.push({ i, txs, inc: round2(inc), out: round2(out), vUsed: round2(vUsed), carry, opening, balance, available: round2(opening + carry + inc), vStart, vCarry, vResidual, start: p.start, end: periodEndShown(i) });
     });
     calcCache = { per, future, before };
     return calcCache;
@@ -464,6 +504,11 @@
         <div class="b-actions">${salTx ? `<button class="btn sm primary" data-action="edit-tx" data-id="${salTx.id}">Modifica importo</button>` : ''}
         <button class="btn sm" data-action="dismiss-notice">OK</button></div></div></div>`;
     }
+    if (isCurrent && isManual() && today >= periodNextStart(i)) {
+      html += `<div class="banner green"><div class="b-icon">💼</div><div class="b-body"><strong>Stipendio in arrivo?</strong><br>
+        Era previsto intorno al ${fmtShort(periodNextStart(i))}. Quando arriva registralo: si apre il nuovo periodo.
+        <div class="b-actions"><button class="btn sm primary" data-action="salary">Registra stipendio</button></div></div></div>`;
+    }
     if (s.vouchers.enabled && p.vPending) {
       html += `<div class="banner beige"><div class="b-icon">🍽️</div><div class="b-body"><strong>Buoni pasto del periodo</strong><br>
         ${s.vouchers.mode === 'default' ? `Hai ricevuto ${p.vCount} buoni come al solito? Conferma o modifica.` : 'Quanti buoni pasto hai ricevuto in questo periodo?'}
@@ -496,7 +541,10 @@
     let daily = '';
     if (isCurrent) {
       const daysLeft = daysBetween(today, c.end) + 1;
-      if (c.balance > 0 && daysLeft > 0) daily = `Puoi spendere circa <strong>${money(c.balance / daysLeft)}</strong> al giorno · ${daysLeft} ${daysLeft === 1 ? 'giorno rimasto' : 'giorni rimasti'}`;
+      const est = isOpenEnded(i) ? '~' : '';
+      if (isOpenEnded(i) && today >= periodNextStart(i)) daily = `Stipendio previsto intorno al ${fmtShort(periodNextStart(i))}: registralo quando arriva`;
+      else if (c.balance > 0 && daysLeft > 0) daily = `Puoi spendere circa <strong>${money(c.balance / daysLeft)}</strong> al giorno · ${est}${daysLeft} ${daysLeft === 1 ? 'giorno rimasto' : 'giorni rimasti'}`;
+      else if (c.balance <= 0) daily = `Puoi spendere circa <strong>${money(c.balance / daysLeft)}</strong> al giorno · ${daysLeft} ${daysLeft === 1 ? 'giorno rimasto' : 'giorni rimasti'}`;
       else if (c.balance <= 0) daily = `<span class="neg">Sei in rosso di ${money(-c.balance)}</span> · ${daysLeft} giorni alla fine`;
     } else {
       daily = `Periodo chiuso · ${c.balance >= 0 ? 'avanzati' : 'mancati'} ${money(Math.abs(c.balance))}`;
@@ -513,13 +561,16 @@
         <div><small>Uscite</small><span class="num" style="color:var(--beige)">−${money(c.out + Math.max(-c.carry, 0))}</span></div>
       </div>
       <div class="progress ${spentRatio >= 1 ? 'over' : spentRatio >= 0.85 ? 'warn' : ''}"><i style="width:${clamp(spentRatio * 100, 0, 100)}%"></i></div>
-      <div class="b-progress-label"><span>Speso ${pct(spentRatio)}</span><span>Giorno ${dayNum} di ${totalDays}</span></div>
+      <div class="b-progress-label"><span>Speso ${pct(spentRatio)}</span><span>Giorno ${isCurrent ? daysBetween(c.start, today) + 1 : dayNum} di ${isOpenEnded(i) ? '~' : ''}${totalDays}</span></div>
     </section>`;
 
     html += `<div class="io-buttons">
       <button class="io-btn in" data-action="new-tx" data-type="in">${ICONS.plus} IN</button>
       <button class="io-btn out" data-action="new-tx" data-type="out">${ICONS.minus} OUT</button>
     </div>`;
+    if (isCurrent && isManual()) {
+      html += `<button class="btn block salary-btn" data-action="salary">💼 È arrivato lo stipendio? <span class="faint">Registralo</span></button>`;
+    }
 
     // Movimenti
     html += `<div class="list-header"><h2>Movimenti</h2><span class="muted" style="font-size:13px">${c.txs.length} ${c.txs.length === 1 ? 'movimento' : 'movimenti'}</span></div>`;
@@ -579,13 +630,14 @@
   function openTxForm(opts) {
     const t = opts.id ? state.tx.find((x) => x.id === opts.id) : null;
     if (opts.id && !t) return;
-    const type = t ? t.type : opts.type;
+    const type = t ? t.type : (opts.salary ? 'in' : opts.type);
     form = {
       id: t ? t.id : null,
       type,
-      amountStr: t ? amountToInput(t.amount) : '',
-      catId: t ? t.catId : (opts.catId || (type === 'in' ? 'i-salary' : 'o-food')),
-      date: t ? t.date : defaultDateForPeriod(ui.periodIdx),
+      amountStr: t ? amountToInput(t.amount) : (opts.salary ? amountToInput(state.settings.salary.amount) : ''),
+      catId: t ? t.catId : (opts.salary ? 'i-salary' : (opts.catId || defaultCat(type))),
+      date: t ? t.date : (opts.salary ? todayISO() : defaultDateForPeriod(ui.periodIdx)),
+      newPeriod: true,
       note: t ? t.note : '',
       useV: t ? !!t.vouchers : !!opts.useV,
       vCount: t && t.vouchers ? t.vouchers : 1,
@@ -598,6 +650,15 @@
     renderTxForm(true);
   }
   const catExists = (id, type) => state.categories[type].some((c) => c.id === id);
+  /** In modalità manuale l'entrata generica non parte da "Stipendio" (che ha il suo pulsante). */
+  function defaultCat(type) {
+    if (type === 'out') return 'o-food';
+    if (!isManual()) return 'i-salary';
+    const c = state.categories.in.find((x) => x.id !== 'i-salary');
+    return c ? c.id : 'i-salary';
+  }
+  /** Il modulo è quello di "stipendio arrivato" (apre un nuovo periodo). */
+  const isSalaryForm = (f) => isManual() && !f.id && f.type === 'in' && f.catId === 'i-salary';
 
   function voucherValueForDate(iso) {
     const i = periodIndexOf(iso);
@@ -622,13 +683,25 @@
     const vValue = voucherValueForDate(f.date || todayISO());
     const editing = !!f.id;
     const amount = parseAmount(f.amountStr);
-    let html = sheetHead(editing ? 'Modifica movimento' : (isOut ? 'Nuova uscita' : 'Nuova entrata'));
+    const salaryForm = isSalaryForm(f);
+    let html = sheetHead(editing ? 'Modifica movimento' : salaryForm ? '💼 Stipendio arrivato' : (isOut ? 'Nuova uscita' : 'Nuova entrata'));
 
     if (!editing) {
       html += `<div class="seg io"><button class="in ${!isOut ? 'active' : ''}" data-action="f-type" data-type="in">IN · Entrata</button><button class="out ${isOut ? 'active' : ''}" data-action="f-type" data-type="out">OUT · Uscita</button></div>`;
     }
     html += `<div class="field"><label for="f-amount">${isOut && f.useV ? 'Parte pagata in euro (oltre ai buoni)' : f.split ? 'Importo totale' : 'Importo'}</label>
       <input id="f-amount" class="input amount num" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${esc(f.amountStr)}"></div>`;
+
+    if (salaryForm) {
+      const cur = state.periods[currentIdx()];
+      const today = todayISO();
+      html += `<div class="field"><label for="f-date">📅 Giorno in cui è arrivato</label>
+        <input id="f-date" class="input date-big" type="date" max="${today}" value="${esc(f.date)}">
+        <div class="quick-dates">${[[0, 'Oggi'], [1, 'Ieri'], [2, "L'altro ieri"]].map(([n, l]) => `<button class="chip ${f.date === addDays(today, -n) ? 'active' : ''}" data-action="f-quickdate" data-v="${addDays(today, -n)}">${l}</button>`).join('')}</div></div>`;
+      html += `<div class="toggle-row"><div class="tr-text"><strong>Inizia un nuovo periodo da questo giorno</strong><span>Il periodo in corso (dal ${fmtShort(cur.start)}) si chiude il giorno prima</span></div>
+        <label class="switch"><input type="checkbox" data-action="f-newperiod" ${f.newPeriod ? 'checked' : ''}><span class="slider"></span></label></div>`;
+      if (!f.newPeriod) html += `<div class="hint" style="margin:-6px 0 12px">Verrà aggiunto come entrata nel periodo della data scelta (es. tredicesima o un arretrato).</div>`;
+    }
 
     if (isOut && s.vouchers.enabled && !f.split) {
       html += `<div class="toggle-row"><div class="tr-text"><strong>🍽️ Pagato con buoni pasto</strong><span>Anche in parte: il resto in euro</span></div>
@@ -658,10 +731,10 @@
     html += `<div class="field"><span class="field-label">Categoria</span><div class="chips">
       ${cats.map((c) => `<button class="chip ${c.id === f.catId ? 'active' : ''}" style="--chip-color:${c.color}" data-action="f-cat" data-id="${c.id}">${c.icon} ${esc(c.name)}</button>`).join('')}
       <button class="chip" data-action="new-cat" data-type="${f.type}">＋ Nuova</button></div></div>`;
-    html += `<div class="input-row"><div class="field"><label for="f-date">Data</label><input id="f-date" class="input" type="date" value="${esc(f.date)}"></div></div>`;
+    if (!salaryForm) html += `<div class="input-row"><div class="field"><label for="f-date">Data</label><input id="f-date" class="input" type="date" value="${esc(f.date)}"></div></div>`;
     html += `<div class="field"><label for="f-note">Nota (facoltativa)</label><input id="f-note" class="input" maxlength="80" placeholder="${isOut ? 'Es. pizza con amici' : 'Es. rimborso spese'}" value="${esc(f.note)}"></div>`;
     if (f.error) html += `<div class="error" style="margin-bottom:10px">${esc(f.error)}</div>`;
-    html += `<div class="form-actions">${editing ? `<button class="btn danger" data-action="f-delete">Elimina</button>` : ''}<button class="btn ${isOut ? 'beige' : 'primary'}" data-action="f-save">${editing ? 'Salva' : 'Aggiungi'}</button></div>`;
+    html += `<div class="form-actions">${editing ? `<button class="btn danger" data-action="f-delete">Elimina</button>` : ''}<button class="btn ${isOut ? 'beige' : 'primary'}" data-action="f-save">${editing ? 'Salva' : salaryForm && f.newPeriod ? 'Registra e inizia il periodo' : 'Aggiungi'}</button></div>`;
 
     openSheet(html, (el) => {
       const amt = el.querySelector('#f-amount');
@@ -676,7 +749,7 @@
       if (months) months.addEventListener('input', updatePer);
       if (amt) amt.addEventListener('input', () => { if (form.split) updatePer(); });
       const date = el.querySelector('#f-date');
-      if (date) date.addEventListener('change', () => { syncForm(); if (form.useV) renderTxForm(); });
+      if (date) date.addEventListener('change', () => { syncForm(); if (form.useV || isSalaryForm(form)) renderTxForm(); });
     });
   }
 
@@ -690,6 +763,23 @@
     if (!f.date) { f.error = 'Inserisci una data.'; return renderTxForm(); }
     const useV = f.type === 'out' && f.useV && state.settings.vouchers.enabled;
     if (!(amount > 0) && !(useV && f.vCount > 0)) { f.error = 'Inserisci un importo.'; return renderTxForm(); }
+    if (isSalaryForm(f) && f.newPeriod) {
+      const cur = state.periods[currentIdx()];
+      if (f.date > todayISO()) { f.error = 'La data non può essere nel futuro.'; return renderTxForm(); }
+      if (f.date < cur.start) {
+        f.error = `Il periodo in corso è iniziato il ${fmtFull(cur.start)}. Per aggiungere uno stipendio a un periodo passato disattiva "Inizia un nuovo periodo".`;
+        return renderTxForm();
+      }
+      if (f.date > cur.start) {
+        if (!(amount > 0)) { f.error = 'Inserisci l\'importo dello stipendio.'; return renderTxForm(); }
+        createPeriod(f.date, { salaryAmount: amount, note: f.note.trim() || 'Stipendio' });
+        state.settings.salary.amount = amount;
+        save(); closeSheet(); ui.periodIdx = currentIdx(); render();
+        toast('Nuovo periodo iniziato 🎉');
+        return;
+      }
+      // stessa data d'inizio del periodo in corso: si aggiunge come entrata normale
+    }
     if (state.periods.length && f.date < state.periods[0].start) {
       f.error = `La data è precedente all'inizio del primo periodo (${fmtFull(state.periods[0].start)}).`;
       return renderTxForm();
@@ -700,6 +790,19 @@
     };
     if (f.id) {
       const t = state.tx.find((x) => x.id === f.id);
+      if (t.opensPeriod && f.date !== t.date) {
+        const pi = state.periods.findIndex((pp) => pp.start === t.date);
+        if (pi >= 0) {
+          const prev = state.periods[pi - 1], next = state.periods[pi + 1];
+          if ((prev && f.date <= prev.start) || (next && f.date >= next.start) || f.date > todayISO()) {
+            f.error = 'Con questa data il periodo si sovrapporrebbe a un altro. Scegli una data tra ' + (prev ? fmtShort(addDays(prev.start, 1)) : 'l\'inizio') + ' e ' + (next ? fmtShort(addDays(next.start, -1)) : 'oggi') + '.';
+            return renderTxForm();
+          }
+          state.tx.forEach((x) => { if (x.wasDeferred && x.date === t.date) x.date = f.date; });
+          state.periods[pi].start = f.date;
+        }
+      }
+      if (t.opensPeriod && base.amount > 0 && t === lastSalaryTx()) state.settings.salary.amount = base.amount;
       Object.assign(t, base);
       save(); closeSheet(); render(); toast('Movimento aggiornato');
       return;
@@ -708,12 +811,14 @@
       const n = f.months;
       const per = Math.floor((amount / n) * 100) / 100;
       const gid = uid();
-      let start = periodStartOfDate(f.date);
+      const pi = periodIndexOf(f.date);
       for (let k = 0; k < n; k++) {
         const value = k === n - 1 ? round2(amount - per * (n - 1)) : per;
-        const date = k === 0 ? f.date : start;
-        addTx(Object.assign({}, base, { amount: value, date, group: { id: gid, i: k, n, total: amount }, createdAt: Date.now() + k }));
-        start = computeNextStartFrom(start);
+        const extra = { amount: value, group: { id: gid, i: k, n, total: amount }, createdAt: Date.now() + k };
+        if (k === 0) extra.date = f.date;
+        else if (pi >= 0 && state.periods[pi + k]) { extra.date = state.periods[pi + k].start; extra.wasDeferred = true; }
+        else { extra.date = ''; extra.deferred = true; }
+        addTx(Object.assign({}, base, extra));
       }
       save(); closeSheet(); jumpToDate(f.date); render(); toast(`Divisa in ${n} rate da ${money(per)}`);
       return;
@@ -723,17 +828,10 @@
     toast(f.type === 'in' ? 'Entrata aggiunta' : 'Uscita aggiunta');
   }
 
-  function periodStartOfDate(iso) {
-    const i = periodIndexOf(iso);
-    if (i >= 0) return state.periods[i].start;
-    return periodStartFor(iso, state.settings.salary.payday);
+  function lastSalaryTx() {
+    return state.tx.filter((x) => x.opensPeriod).sort((a, b) => (a.date < b.date ? 1 : -1))[0];
   }
-  function computeNextStartFrom(startISO) {
-    const i = state.periods.findIndex((p) => p.start === startISO);
-    if (i >= 0 && state.periods[i + 1]) return state.periods[i + 1].start;
-    const next = computeNextStart(startISO);
-    return next;
-  }
+
   function jumpToDate(iso) {
     const i = periodIndexOf(iso);
     if (i >= 0) ui.periodIdx = i;
@@ -755,6 +853,24 @@
       if (!res) return;
       if (res === 'all') state.tx = state.tx.filter((x) => !(x.group && x.group.id === t.group.id));
       else state.tx = state.tx.filter((x) => x.id !== t.id);
+    } else if (t.opensPeriod && state.periods.findIndex((pp) => pp.start === t.date) > 0) {
+      const pi = state.periods.findIndex((pp) => pp.start === t.date);
+      const res = await dialog({
+        title: 'Eliminare lo stipendio?',
+        message: `Questo stipendio ha aperto il periodo dal ${fmtFull(t.date)}.`,
+        buttons: [
+          { label: 'Elimina e annulla il nuovo periodo', value: 'merge', cls: 'danger' },
+          { label: 'Elimina solo il movimento', value: 'one', cls: '' },
+          { label: 'Annulla', value: null, cls: 'ghost' },
+        ],
+      });
+      if (!res) return;
+      if (res === 'merge') {
+        unassignInstallments(t.date);
+        state.periods.splice(pi, 1);
+        ui.periodIdx = Math.min(ui.periodIdx, currentIdx());
+      }
+      state.tx = state.tx.filter((x) => x.id !== t.id);
     } else {
       const ok = await confirmDlg('Eliminare il movimento?', `${catById(t.catId).name} · ${money(txTotal(t))}`, 'Elimina', true);
       if (!ok) return;
@@ -1012,7 +1128,7 @@
     const today = todayISO();
     const active = Object.values(groups).map((items) => {
       items.sort((a, b) => a.group.i - b.group.i);
-      const remaining = items.filter((t) => t.date > today);
+      const remaining = items.filter((t) => t.deferred || t.date > today);
       return { items, remaining, first: items[0] };
     }).filter((g) => g.remaining.length > 0);
     if (!active.length) return '';
@@ -1023,7 +1139,7 @@
       return `<button class="rank-row" data-action="edit-tx" data-id="${g.first.id}"><div class="r-icon" style="${iconBg(cat.color)}">${cat.icon}</div><div class="r-main">
         <div class="r-top"><strong>${esc(g.first.note || cat.name)}</strong><span class="num">${money(g.first.amount)}/mese</span></div>
         <div class="r-bar"><i style="width:${(done / n) * 100}%;background:${cat.color}"></i></div>
-        <div class="r-sub"><span>${done} di ${n} rate pagate</span><span>Restano ${money(sum(g.remaining, (t) => t.amount))} · fino a ${fmtShort(g.items[g.items.length - 1].date)}</span></div></div></button>`;
+        <div class="r-sub"><span>${done} di ${n} rate pagate</span><span>Restano ${money(sum(g.remaining, (t) => t.amount))} · ${g.remaining.length} ${g.remaining.length === 1 ? 'rata' : 'rate'}</span></div></div></button>`;
     }).join('')}</section>`;
   }
 
@@ -1086,13 +1202,21 @@
       <div class="field"><label for="s-name">Il tuo nome (facoltativo)</label><input id="s-name" class="input" data-setting="name" maxlength="30" value="${esc(s.name)}" placeholder="Per il saluto in home"></div>
       <div class="field" style="margin-bottom:0"><label for="s-currency">Valuta</label><select id="s-currency" class="input" data-setting="currency">${CURRENCIES.map((c) => `<option value="${c.code}" ${c.code === s.currency ? 'selected' : ''}>${c.label}</option>`).join('')}</select></div></div>`;
 
+    const salaryModes = [['manual', 'Lo inserisco io quando arriva', 'Giorno variabile: scegli la data dal calendario e si apre il nuovo periodo'], ['auto', 'Giorno fisso, in automatico', 'Lo stipendio viene aggiunto da solo ogni mese nel giorno scelto']];
     html += `<div class="group-title">Stipendio</div><div class="settings-group" style="padding:14px 16px">
-      <div class="input-row"><div class="field"><label for="s-salary">Stipendio netto predefinito</label><input id="s-salary" class="input num" data-setting="salary" inputmode="decimal" value="${amountToInput(s.salary.amount)}" placeholder="0,00"></div>
+      <div class="field"><span class="field-label">Come arriva lo stipendio</span>${salaryModes.map(([val, t, d]) => `<button class="choice ${s.salary.mode === val ? 'active' : ''}" data-action="salary-mode" data-v="${val}"><strong>${t}</strong><span>${d}</span></button>`).join('')}</div>`;
+    if (s.salary.mode === 'manual') {
+      html += `<div class="field"><label for="s-salary">Importo abituale</label><input id="s-salary" class="input num" data-setting="salary" inputmode="decimal" value="${amountToInput(s.salary.amount)}" placeholder="0,00">
+        <div class="hint">Viene proposto quando registri lo stipendio, e puoi cambiarlo ogni volta. Si aggiorna da solo con l'ultimo importo registrato.</div></div>
+      <div class="hint">Il periodo va dal giorno in cui registri lo stipendio fino al giorno prima del successivo. Tredicesima o premi: registrali come stipendio disattivando "Inizia un nuovo periodo", oppure come entrata Extra.</div></div>`;
+    } else {
+      html += `<div class="input-row"><div class="field"><label for="s-salary">Stipendio netto predefinito</label><input id="s-salary" class="input num" data-setting="salary" inputmode="decimal" value="${amountToInput(s.salary.amount)}" placeholder="0,00"></div>
       <div class="field"><label for="s-payday">Giorno di accredito</label><select id="s-payday" class="input" data-setting="payday">${idxRange(1, 31).map((d) => `<option value="${d}" ${d === s.salary.payday ? 'selected' : ''}>${d}</option>`).join('')}</select></div></div>
       <div class="hint" style="margin-top:-6px">Il periodo va dal giorno di accredito al giorno prima dell'accredito successivo. Lo stipendio viene aggiunto in automatico a ogni nuovo periodo e puoi modificarlo di volta in volta. Le modifiche valgono dal prossimo periodo.</div>
       <div class="toggle-row" style="padding-bottom:0"><div class="tr-text"><strong>Mensilità aggiuntive</strong><span>Tredicesima, quattordicesima, premi fissi</span></div><button class="btn sm" data-action="add-extra">＋ Aggiungi</button></div>
       ${s.extras.length ? `<div style="margin-top:8px">${s.extras.map((e, k) => `<button class="s-row" style="padding:10px 0" data-action="edit-extra" data-k="${k}"><div class="s-main"><strong>${esc(e.label)}</strong><span>${MONTHS_LONG[e.month - 1]}</span></div><div class="s-value num">${money(e.amount)}</div>${ICONS.chev}</button>`).join('')}</div>` : ''}
     </div>`;
+    }
 
     html += `<div class="group-title">Buoni pasto</div><div class="settings-group" style="padding:4px 16px 14px">
       <div class="toggle-row"><div class="tr-text"><strong>Uso i buoni pasto</strong><span>Mostra il contatore dei buoni in home</span></div><label class="switch"><input type="checkbox" data-setting="vEnabled" ${v.enabled ? 'checked' : ''}><span class="slider"></span></label></div>
@@ -1263,9 +1387,9 @@
   }
   function exportCSV() {
     const rows = [['Data', 'Tipo', 'Categoria', 'Importo euro', 'Buoni usati', 'Valore buoni', 'Totale', 'Nota', 'Rata']];
-    state.tx.slice().sort((a, b) => (a.date < b.date ? -1 : 1)).forEach((t) => {
+    state.tx.slice().sort((a, b) => ((a.date || '9999') < (b.date || '9999') ? -1 : 1)).forEach((t) => {
       const n = (v) => String(round2(v)).replace('.', ',');
-      rows.push([t.date, t.type === 'in' ? 'Entrata' : 'Uscita', catById(t.catId).name, n(t.type === 'in' ? t.amount : -t.amount), t.vouchers || 0, n(txVoucherValue(t)), n(t.type === 'in' ? t.amount : -txTotal(t)), t.note || '', t.group ? `${t.group.i + 1}/${t.group.n}` : '']);
+      rows.push([t.deferred ? 'rata futura' : t.date, t.type === 'in' ? 'Entrata' : 'Uscita', catById(t.catId).name, n(t.type === 'in' ? t.amount : -t.amount), t.vouchers || 0, n(txVoucherValue(t)), n(t.type === 'in' ? t.amount : -txTotal(t)), t.note || '', t.group ? `${t.group.i + 1}/${t.group.n}` : '']);
     });
     const csv = '﻿' + rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\r\n');
     download(`bilancio-movimenti-${todayISO()}.csv`, csv, 'text/csv;charset=utf-8');
@@ -1303,7 +1427,7 @@
 
   /* ---------------- ONBOARDING ---------------- */
   function onbData() {
-    if (!ui.onb.d) ui.onb.d = { name: '', salary: '', payday: 27, currency: 'EUR', vEnabled: true, vMode: 'fixed', vCount: 20, vValue: '8', vRollover: true, start: 'fresh', balance: '', vNow: '' };
+    if (!ui.onb.d) ui.onb.d = { name: '', salary: '', salMode: 'manual', salDate: todayISO(), payday: 27, currency: 'EUR', vEnabled: true, vMode: 'fixed', vCount: 20, vValue: '8', vRollover: true, start: 'fresh', balance: '', vNow: '' };
     return ui.onb.d;
   }
   function renderOnboarding() {
@@ -1327,10 +1451,15 @@
     } else if (step === 1) {
       html += dots + `<div class="o-step">Passo 1 di ${total}</div><h1>Il tuo stipendio</h1><p class="lead">Serve per calcolare il saldo di ogni periodo. Potrai cambiarlo in qualsiasi momento.</p>
         <div class="field"><label for="o-name">Come ti chiami? (facoltativo)</label><input id="o-name" class="input" maxlength="30" value="${esc(d.name)}"></div>
-        <div class="field"><label for="o-salary">Stipendio netto mensile</label><input id="o-salary" class="input amount num" inputmode="decimal" placeholder="0,00" value="${esc(d.salary)}"></div>
-        <div class="input-row"><div class="field"><label for="o-payday">Giorno di accredito</label><select id="o-payday" class="input">${idxRange(1, 31).map((x) => `<option value="${x}" ${x === Number(d.payday) ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
-        <div class="field"><label for="o-currency">Valuta</label><select id="o-currency" class="input">${CURRENCIES.map((c) => `<option value="${c.code}" ${c.code === d.currency ? 'selected' : ''}>${c.label}</option>`).join('')}</select></div></div>
-        <div class="hint" style="margin-top:-6px;margin-bottom:18px">Il periodo va dal giorno di accredito fino al giorno prima del prossimo stipendio.</div>`;
+        <div class="field"><span class="field-label">Come arriva lo stipendio?</span>
+          <button class="choice ${d.salMode === 'manual' ? 'active' : ''}" data-action="onb-salmode" data-v="manual"><strong>In giorni diversi: lo inserisco io</strong><span>Quando arriva lo registri scegliendo il giorno dal calendario</span></button>
+          <button class="choice ${d.salMode === 'auto' ? 'active' : ''}" data-action="onb-salmode" data-v="auto"><strong>Sempre lo stesso giorno</strong><span>Viene aggiunto in automatico ogni mese</span></button></div>
+        <div class="field"><label for="o-salary">${d.salMode === 'manual' ? 'Ultimo stipendio ricevuto (netto)' : 'Stipendio netto mensile'}</label><input id="o-salary" class="input amount num" inputmode="decimal" placeholder="0,00" value="${esc(d.salary)}"></div>
+        ${d.salMode === 'manual'
+          ? `<div class="field"><label for="o-saldate">📅 Giorno in cui è arrivato</label><input id="o-saldate" class="input date-big" type="date" max="${todayISO()}" value="${esc(d.salDate)}"></div>`
+          : `<div class="field"><label for="o-payday">Giorno di accredito</label><select id="o-payday" class="input">${idxRange(1, 31).map((x) => `<option value="${x}" ${x === Number(d.payday) ? 'selected' : ''}>${x}</option>`).join('')}</select></div>`}
+        <div class="field"><label for="o-currency">Valuta</label><select id="o-currency" class="input">${CURRENCIES.map((c) => `<option value="${c.code}" ${c.code === d.currency ? 'selected' : ''}>${c.label}</option>`).join('')}</select></div>
+        <div class="hint" style="margin-top:-6px;margin-bottom:18px">Il periodo va dall'arrivo dello stipendio fino al giorno prima del prossimo.</div>`;
     } else if (step === 2) {
       html += dots + `<div class="o-step">Passo 2 di ${total}</div><h1>Buoni pasto</h1><p class="lead">Hanno un contatore separato dal saldo in euro.</p>
         <div class="toggle-row"><div class="tr-text"><strong>Ricevo buoni pasto</strong></div><label class="switch"><input type="checkbox" id="o-venabled" data-action="onb-vtoggle" ${d.vEnabled ? 'checked' : ''}><span class="slider"></span></label></div>`;
@@ -1343,9 +1472,9 @@
           <div class="toggle-row"><div class="tr-text"><strong>Riporta i buoni avanzati</strong><span>Si sommano a quelli del mese dopo</span></div><label class="switch"><input type="checkbox" id="o-vrollover" ${d.vRollover ? 'checked' : ''}><span class="slider"></span></label></div>`;
       }
     } else if (step === 3) {
-      const start = periodStartFor(todayISO(), Number(d.payday));
-      const end = addDays(paydayDate(parseISO(start).getFullYear(), parseISO(start).getMonth() + 1, Number(d.payday)), -1);
-      html += dots + `<div class="o-step">Passo 3 di ${total}</div><h1>Punto di partenza</h1><p class="lead">Il periodo in corso va dal <strong>${fmtFull(start)}</strong> al <strong>${fmtFull(end)}</strong>.</p>
+      const start = onbStart(d);
+      const end = d.salMode === 'manual' ? null : addDays(paydayDate(parseISO(start).getFullYear(), parseISO(start).getMonth() + 1, Number(d.payday)), -1);
+      html += dots + `<div class="o-step">Passo 3 di ${total}</div><h1>Punto di partenza</h1><p class="lead">${end ? `Il periodo in corso va dal <strong>${fmtFull(start)}</strong> al <strong>${fmtFull(end)}</strong>.` : `Il periodo in corso è iniziato il <strong>${fmtFull(start)}</strong>, con l'arrivo dello stipendio, e finirà quando registrerai il prossimo.`}</p>
         <button class="choice ${d.start === 'fresh' ? 'active' : ''}" data-action="onb-start" data-v="fresh"><strong>Parto dallo stipendio intero</strong><span>Inserirò io le spese già fatte in questo periodo</span></button>
         <button class="choice ${d.start === 'mid' ? 'active' : ''}" data-action="onb-start" data-v="mid"><strong>Parto da quello che mi resta adesso</strong><span>Inserisco il saldo attuale e conto solo le spese da oggi</span></button>`;
       if (d.start === 'mid') {
@@ -1356,7 +1485,7 @@
       const sal = parseAmount(d.salary);
       html += dots + `<div class="hero">✅</div><h1>Tutto pronto!</h1><p class="lead">Ecco il riepilogo. Puoi cambiare tutto quando vuoi dalle Impostazioni ⚙️, comprese le categorie.</p>
         <div class="settings-group">
-          <div class="s-row"><div class="s-main"><strong>Stipendio</strong><span>Accredito il giorno ${d.payday}</span></div><div class="s-value num">${isFinite(sal) ? money(sal) : '—'}</div></div>
+          <div class="s-row"><div class="s-main"><strong>Stipendio</strong><span>${d.salMode === 'manual' ? `Inserito da te · ultimo il ${fmtShort(d.salDate)}` : `Accredito il giorno ${d.payday}`}</span></div><div class="s-value num">${isFinite(sal) ? money(sal) : '—'}</div></div>
           <div class="s-row"><div class="s-main"><strong>Buoni pasto</strong><span>${d.vEnabled ? `${d.vCount} × ${money(parseAmount(d.vValue) || 0)}` : 'Non attivi'}</span></div><div class="s-value num">${d.vEnabled ? money((parseInt(d.vCount, 10) || 0) * (parseAmount(d.vValue) || 0)) : ''}</div></div>
           <div class="s-row"><div class="s-main"><strong>Partenza</strong><span>${d.start === 'mid' ? 'Dal saldo attuale' : 'Dallo stipendio intero'}</span></div><div class="s-value num">${d.start === 'mid' ? money(parseAmount(d.balance) || 0) : ''}</div></div>
         </div>
@@ -1368,11 +1497,14 @@
     html += '<div id="onb-error" class="error"></div></div>';
     return html;
   }
+  function onbStart(d) {
+    return d.salMode === 'manual' ? (d.salDate || todayISO()) : periodStartFor(todayISO(), Number(d.payday));
+  }
   function syncOnb() {
     const d = onbData();
     const v = (id) => { const el = document.getElementById(id); return el ? (el.type === 'checkbox' ? el.checked : el.value) : undefined; };
     const set = (k, id) => { const x = v(id); if (x !== undefined) d[k] = x; };
-    set('name', 'o-name'); set('salary', 'o-salary'); set('payday', 'o-payday'); set('currency', 'o-currency');
+    set('name', 'o-name'); set('salary', 'o-salary'); set('payday', 'o-payday'); set('currency', 'o-currency'); set('salDate', 'o-saldate');
     set('vCount', 'o-vcount'); set('vValue', 'o-vvalue'); set('vRollover', 'o-vrollover');
     set('balance', 'o-balance'); set('vNow', 'o-vnow');
     if (d.currency !== state.settings.currency) { state.settings.currency = d.currency; Object.keys(fmtCache).forEach((k) => delete fmtCache[k]); }
@@ -1383,6 +1515,7 @@
     if (ui.onb.step === 1) {
       const s = parseAmount(d.salary);
       if (d.salary && (!isFinite(s) || s < 0)) return 'Lo stipendio non è valido.';
+      if (d.salMode === 'manual' && (!d.salDate || d.salDate > todayISO())) return 'Scegli il giorno in cui è arrivato lo stipendio (non nel futuro).';
     }
     if (ui.onb.step === 2 && d.vEnabled) {
       if (!(parseInt(d.vCount, 10) >= 0)) return 'Numero di buoni non valido.';
@@ -1400,17 +1533,18 @@
     st.settings.name = String(d.name || '').trim();
     st.settings.currency = d.currency;
     const sal = parseAmount(d.salary);
-    st.settings.salary = { amount: isFinite(sal) && sal > 0 ? round2(sal) : 0, payday: Number(d.payday) };
+    const manual = d.salMode === 'manual';
+    st.settings.salary = { amount: isFinite(sal) && sal > 0 ? round2(sal) : 0, payday: manual ? parseISO(d.salDate).getDate() : Number(d.payday), mode: manual ? 'manual' : 'auto' };
     st.settings.vouchers = { enabled: !!d.vEnabled, mode: d.vMode, count: parseInt(d.vCount, 10) || 0, value: round2(parseAmount(d.vValue) || 0), rollover: !!d.vRollover };
     st.onboarded = true;
     state = st;
-    const start = periodStartFor(todayISO(), st.settings.salary.payday);
+    const start = onbStart(d);
     if (d.start === 'mid') {
       const vNow = d.vNow === '' || d.vNow == null ? null : parseInt(d.vNow, 10);
       const p = createPeriod(start, { opening: round2(parseAmount(d.balance)), vouchersNow: vNow != null && vNow >= 0 ? vNow : undefined });
       if (vNow != null && vNow >= 0) p.vPending = false;
     } else {
-      createPeriod(start, {});
+      createPeriod(start, manual ? { salaryAmount: st.settings.salary.amount } : {});
     }
     save();
     ui.periodIdx = null; ui.view = 'home';
@@ -1434,8 +1568,10 @@
     'new-tx': (el) => openTxForm({ type: el.dataset.type }),
     'edit-tx': (el) => openTxForm({ id: el.dataset.id }),
     'close-sheet': () => closeSheet(),
-    'f-type': (el) => { syncForm(); form.type = el.dataset.type; form.catId = el.dataset.type === 'in' ? 'i-salary' : 'o-food'; form.split = false; form.useV = false; form.error = ''; renderTxForm(); },
-    'f-cat': (el) => { syncForm(); form.catId = el.dataset.id; form.catTouched = true; sheetEl.querySelectorAll('[data-action="f-cat"]').forEach((b) => b.classList.toggle('active', b === el)); },
+    'salary': () => openTxForm({ salary: true }),
+    'f-quickdate': (el) => { syncForm(); form.date = el.dataset.v; renderTxForm(); },
+    'f-type': (el) => { syncForm(); form.type = el.dataset.type; form.catId = defaultCat(el.dataset.type); form.split = false; form.useV = false; form.error = ''; renderTxForm(); },
+    'f-cat': (el) => { syncForm(); const was = isSalaryForm(form); form.catId = el.dataset.id; form.catTouched = true; if (was !== isSalaryForm(form)) { if (isSalaryForm(form) && !form.amountStr) form.amountStr = amountToInput(state.settings.salary.amount); return renderTxForm(); } sheetEl.querySelectorAll('[data-action="f-cat"]').forEach((b) => b.classList.toggle('active', b === el)); },
     'f-vstep': (el) => { syncForm(); form.vCount = clamp(form.vCount + Number(el.dataset.d), 1, 99); renderTxForm(); },
     'f-save': () => saveTxForm(),
     'f-delete': () => deleteTxForm(),
@@ -1452,6 +1588,18 @@
     'c-color': (el) => { syncCatForm(); catForm.color = el.dataset.v; renderCatForm(); },
     'c-save': () => saveCatForm(),
     'c-delete': () => deleteCat(),
+    'salary-mode': async (el) => {
+      const mode = el.dataset.v;
+      const sal = state.settings.salary;
+      if (mode === sal.mode) return;
+      if (mode === 'auto' && state.periods.length) {
+        const ok = await confirmDlg('Passare al giorno fisso?', `Lo stipendio verrà aggiunto in automatico ogni mese nel giorno ${parseISO(state.periods[currentIdx()].start).getDate()} (puoi cambiarlo subito sotto).`, 'Conferma');
+        if (!ok) return;
+        sal.payday = parseISO(state.periods[currentIdx()].start).getDate();
+      }
+      sal.mode = mode;
+      save(); const y = window.scrollY; render(); window.scrollTo(0, y); toast('Salvato');
+    },
     'v-mode': (el) => { state.settings.vouchers.mode = el.dataset.v; save(); const y = window.scrollY; render(); window.scrollTo(0, y); },
     'add-extra': () => openExtraForm(null),
     'edit-extra': (el) => openExtraForm(+el.dataset.k),
@@ -1468,6 +1616,7 @@
     'onb-next': () => { syncOnb(); const err = onbValidate(); if (err) return onbError(err); ui.onb.step++; render(); window.scrollTo(0, 0); },
     'onb-back': () => { syncOnb(); ui.onb.step = Math.max(0, ui.onb.step - 1); render(); window.scrollTo(0, 0); },
     'onb-vmode': (el) => { syncOnb(); onbData().vMode = el.dataset.v; render(); },
+    'onb-salmode': (el) => { syncOnb(); onbData().salMode = el.dataset.v; render(); },
     'onb-start': (el) => { syncOnb(); onbData().start = el.dataset.v; render(); },
     'onb-finish': () => finishOnboarding(),
   };
@@ -1487,7 +1636,8 @@
     if (el.dataset && el.dataset.setting) return applySetting(el);
     if (el.id === 'import-file' && el.files && el.files[0]) { importJSON(el.files[0]); el.value = ''; return; }
     const a = el.dataset && el.dataset.action;
-    if (a === 'f-usev') { syncForm(); form.useV = el.checked; form.error = ''; renderTxForm(); }
+    if (a === 'f-newperiod') { syncForm(); form.newPeriod = el.checked; form.error = ''; renderTxForm(); }
+    else if (a === 'f-usev') { syncForm(); form.useV = el.checked; form.error = ''; renderTxForm(); }
     else if (a === 'f-split') {
       syncForm(); form.split = el.checked; form.error = '';
       if (form.split && !form.catTouched && catExists('o-multi', 'out')) form.catId = 'o-multi';

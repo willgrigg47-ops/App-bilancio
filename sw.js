@@ -1,5 +1,5 @@
 /* Service worker: rende l'app utilizzabile offline. Aggiorna CACHE quando cambi i file. */
-const CACHE = 'bilancio-v1';
+const CACHE = 'bilancio-v2';
 const ASSETS = [
   './',
   './index.html',

@@ -6,14 +6,16 @@ App (PWA) per controllare il bilancio mensile, **da stipendio a stipendio**: ent
 
 - **Saldo del periodo** aggiornato subito, con quanto puoi spendere al giorno fino al prossimo stipendio.
 - **IN / OUT**: aggiungi entrate e uscite con importo, categoria, data e nota. Ogni movimento si può modificare o eliminare.
-- **Stipendio automatico**: a ogni nuovo periodo viene aggiunto lo stipendio predefinito, modificabile di volta in volta. Puoi aggiungere anche mensilità extra (tredicesima, quattordicesima).
+- **Stipendio**, in due modalità a scelta:
+  - *Lo inserisco io quando arriva* (predefinita): con il pulsante "💼 È arrivato lo stipendio?" scegli il giorno di arrivo dal calendario e l'importo (viene proposto l'ultimo). Il nuovo periodo inizia quel giorno e il precedente si chiude il giorno prima. La fine del periodo in corso è stimata a un mese e, se lo stipendio tarda, l'app lo segnala. Se registri una data sbagliata puoi correggerla, oppure eliminare lo stipendio e annullare il nuovo periodo.
+  - *Giorno fisso, in automatico*: lo stipendio viene aggiunto da solo ogni mese, modificabile di volta in volta, con eventuali mensilità extra (tredicesima, quattordicesima).
 - **Buoni pasto**:
   - contatore separato dal saldo in euro;
   - spese pagate in tutto o in parte con i buoni;
   - numero fisso, da confermare o variabile ogni mese;
   - buoni avanzati riportati al mese dopo (facoltativo);
   - correzione manuale del residuo.
-- **Servizi pluri-mensili**: una spesa (es. assicurazione 600 € l'anno) si può dividere su N mesi, con una rata scalata a ogni periodo.
+- **Servizi pluri-mensili**: una spesa (es. assicurazione 600 € l'anno) si può dividere su N mesi: la prima rata subito, poi una a ogni nuovo periodo.
 - **Categorie personalizzabili**: nome, emoji, colore e budget mensile facoltativo, con avvisi all'80% e al 100%.
 - **Analisi**, per periodo singolo oppure 3, 6, 12 mesi o tutto lo storico:
   - entrate, uscite, risparmio netto e tasso di risparmio;
